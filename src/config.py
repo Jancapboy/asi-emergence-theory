@@ -37,6 +37,14 @@ class Config:
             "metacognition.gap_threshold": 0.3,
             "metacognition.ece_threshold": 0.2,
             "metacognition.regression_depth_limit": 3,
+            # LLM 配置
+            "llm.provider": os.getenv("AETS_LLM_PROVIDER", "deepseek"),
+            "llm.api_key": os.getenv("DEEPSEEK_API_KEY", ""),
+            "llm.base_url": os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"),
+            "llm.model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
+            "llm.enabled": os.getenv("AETS_LLM_ENABLED", "true").lower() == "true",
+            "llm.temperature": float(os.getenv("AETS_LLM_TEMPERATURE", "0.3")),
+            "llm.max_tokens": int(os.getenv("AETS_LLM_MAX_TOKENS", "2000")),
         }
 
     def get(self, key: str, default: Any = None) -> Any:

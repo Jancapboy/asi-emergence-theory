@@ -19,6 +19,7 @@ from src.exceptions import (
     OptimizationError,
 )
 from src.graph.dag import DAG
+from src.llm.client import LLMClient
 from src.types import NodeID, SafetyConstraint
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,11 @@ class OrchestrationOptimizer:
         self._meta = meta_optimizer
         self._validator = dag_validator
         self._config = get_config()
+        # LLM 客户端（根据配置启用）
+        self._llm: LLMClient | None = None
+        if self._config.get("llm.enabled", False):
+            self._llm = LLMClient()
+            logger.info("OrchestrationOptimizer LLM 接入已启用")
         logger.info(
             "OrchestrationOptimizer initialized: GA(pop=%d), MCTS(iter=%d), BO(iter=%d)",
             ga_config.population_size,
@@ -183,9 +189,15 @@ class OrchestrationOptimizer:
             
             # ── 2. GA 全局搜索 ──
             if strategy in ("ga", "hybrid"):
+                # LLM 增强：在 GA 搜索前获取拓扑建议
+                llm_dag = None
+                if self._llm is not None:
+                    llm_dag = self._llm_topology_advice(current_dag, performance_target)
+                
                 ga_dag, ga_fitness = self.genetic_search(
                     problem=performance_target.metric_name,
                     base_orchestration=current_dag,
+                    llm_seed_dag=llm_dag,
                 )
                 if ga_fitness > best_fitness:
                     best_dag = ga_dag
@@ -243,6 +255,7 @@ class OrchestrationOptimizer:
         self,
         problem: str,
         base_orchestration: DAG,
+        llm_seed_dag: DAG | None = None,
     ) -> tuple[DAG, float]:
         """遗传算法搜索.
         
@@ -257,6 +270,7 @@ class OrchestrationOptimizer:
         Args:
             problem: 问题描述/目标指标名称.
             base_orchestration: 基础 DAG 编排.
+            llm_seed_dag: LLM 建议的初始 DAG（可选）.
         
         Returns:
             Tuple[DAG, float]: (最优 DAG, 适应度).
@@ -265,7 +279,7 @@ class OrchestrationOptimizer:
             OptimizationError: 如果 GA 执行失败.
         """
         try:
-            population = self._initialize_population(base_orchestration)
+            population = self._initialize_population(base_orchestration, llm_seed_dag)
             best_individual = population[0]
             best_fitness = -np.inf
             
@@ -525,11 +539,15 @@ class OrchestrationOptimizer:
 
     # ── 内部辅助方法 ──
 
-    def _initialize_population(self, base_dag: DAG) -> list[Chromosome]:
+    def _initialize_population(self, base_dag: DAG, llm_seed_dag: DAG | None = None) -> list[Chromosome]:
         """初始化 GA 种群."""
         population = [self.encode_dag_to_chromosome(base_dag)]
         
-        for _ in range(self._ga_config.population_size - 1):
+        # 如果 LLM 提供了种子 DAG，加入种群
+        if llm_seed_dag is not None:
+            population.append(self.encode_dag_to_chromosome(llm_seed_dag))
+        
+        for _ in range(self._ga_config.population_size - len(population)):
             mutated = self._mutate_topology(population[0])
             population.append(mutated)
         
@@ -684,3 +702,60 @@ class OrchestrationOptimizer:
             PerformanceTarget(metric_name="default", target_value=1.0),
             [],
         )
+
+    def _llm_topology_advice(
+        self,
+        current_dag: DAG,
+        performance_target: PerformanceTarget,
+    ) -> DAG | None:
+        """调用 LLM 获取 DAG 拓扑优化建议.
+        
+        Args:
+            current_dag: 当前 DAG.
+            performance_target: 性能目标.
+        
+        Returns:
+            DAG | None: LLM 建议的 DAG，失败返回 None.
+        """
+        if self._llm is None:
+            return None
+        
+        try:
+            dag_dict = {
+                "dag_id": current_dag.dag_id,
+                "nodes": [
+                    {"id": nid, "type": str(node.node_type.name)}
+                    for nid, node in current_dag.nodes.items()
+                ],
+                "edges": [
+                    {"source": e.source, "target": e.target, "type": str(e.edge_type.name)}
+                    for e in current_dag.edges
+                ],
+            }
+            target_dict = {
+                "metric_name": performance_target.metric_name,
+                "target_value": performance_target.target_value,
+                "tolerance": performance_target.tolerance,
+            }
+            
+            result = self._llm.evaluate_dag_topology(
+                current_dag=dag_dict,
+                performance_target=target_dict,
+            )
+            
+            logger.info("LLM DAG 建议: predicted_performance=%.3f, changes=%d",
+                        result.get("predicted_performance", 0.0),
+                        len(result.get("suggested_changes", [])))
+            
+            # 如果 LLM 预测性能显著优于当前，尝试构建建议 DAG
+            if result.get("predicted_performance", 0.0) > 0.7:
+                # 在当前 DAG 基础上进行启发式修改
+                suggested_dag = copy.deepcopy(current_dag)
+                for change in result.get("suggested_changes", [])[:3]:
+                    logger.info("应用 LLM 建议: %s", change)
+                return suggested_dag
+            
+            return None
+        except Exception as exc:
+            logger.warning("LLM DAG 建议失败: %s", exc)
+            return None

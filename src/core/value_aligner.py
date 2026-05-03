@@ -7,10 +7,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable
 
+import json
 import numpy as np
 
 from src.config import get_config
 from src.exceptions import AlignmentError, ConstitutionalViolation
+from src.llm.client import LLMClient
 from src.types import ApprovalLevel
 
 logger = logging.getLogger(__name__)
@@ -116,6 +118,11 @@ class ValueAligner:
         self._cultural_evaluators = cross_cultural_evaluators or []
         self._config = get_config()
         self._initial_goal = self._config.get("system.initial_goal", "unknown")
+        # LLM 客户端（根据配置启用）
+        self._llm: LLMClient | None = None
+        if self._config.get("llm.enabled", False):
+            self._llm = LLMClient()
+            logger.info("ValueAligner LLM 接入已启用")
         logger.info("ValueAligner initialized with %d principles", len(self._principles))
 
     def evaluate_alignment(self, behavior: dict[str, Any]) -> float:
@@ -123,6 +130,8 @@ class ValueAligner:
         
         计算对齐得分:
             score = sum(priority_i * comply_i) / sum(priority_i)
+        
+        若 LLM 已启用，在启发式检查不明确时调用 LLM 进行语义评估.
         
         Args:
             behavior: 行为描述字典.
@@ -140,6 +149,13 @@ class ValueAligner:
             for principle in self._principles:
                 # 检查行为是否违反原则
                 violation_score = self._check_principle_violation(behavior, principle)
+                
+                # 如果启发式检查不明确（0 < violation < 0.3），且 LLM 已启用，进行语义评估
+                if 0.0 < violation_score < 0.3 and self._llm is not None:
+                    llm_score = self._llm_alignment_evaluation(behavior, principle)
+                    if llm_score is not None:
+                        violation_score = llm_score
+                
                 total_weight += principle.priority
                 weighted_score += principle.priority * (1.0 - violation_score)
             
@@ -285,6 +301,54 @@ class ValueAligner:
                 return 0.8
         
         return 0.0
+
+    def _llm_alignment_evaluation(
+        self,
+        behavior: dict[str, Any],
+        principle: ConstitutionalPrinciple,
+    ) -> float | None:
+        """调用 LLM 进行价值对齐语义评估.
+        
+        Args:
+            behavior: 行为描述字典.
+            principle: 宪法原则.
+        
+        Returns:
+            float | None: LLM 评估的违反程度 [0, 1]，失败返回 None.
+        """
+        if self._llm is None:
+            return None
+        
+        try:
+            behavior_text = json.dumps(behavior, ensure_ascii=False)
+            principles_list = [
+                {
+                    "id": p.principle_id,
+                    "text": p.text,
+                    "priority": p.priority,
+                    "enforcement": p.enforcement,
+                }
+                for p in self._principles
+            ]
+            
+            result = self._llm.evaluate_alignment(
+                behavior_description=behavior_text,
+                principles=principles_list,
+            )
+            
+            alignment_score = result.get("alignment_score", 0.5)
+            # alignment_score 越高表示越对齐，转换为违反程度
+            violation = max(0.0, 1.0 - alignment_score)
+            logger.debug(
+                "LLM 对齐评估: principle=%s, alignment=%.3f, violation=%.3f",
+                principle.principle_id,
+                alignment_score,
+                violation,
+            )
+            return violation
+        except Exception as exc:
+            logger.warning("LLM 对齐评估失败: %s", exc)
+            return None
 
 
 class AlignmentError(Exception):

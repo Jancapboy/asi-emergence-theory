@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 
 from src.config import get_config
 from src.exceptions import CalibrationError, ModelGapError
+from src.llm.client import LLMClient
 from src.types import BlindSpot
 
 logger = logging.getLogger(__name__)
@@ -148,6 +149,11 @@ class MetaCognitiveMonitor:
         self._gap_threshold = gap_threshold
         self._config = get_config()
         self._regression_depth_limit = 3  # 无限回归截断深度
+        # LLM 客户端（根据配置启用）
+        self._llm: LLMClient | None = None
+        if self._config.get("llm.enabled", False):
+            self._llm = LLMClient()
+            logger.info("MetaCognitiveMonitor LLM 接入已启用")
         logger.info("MetaCognitiveMonitor initialized: gap_threshold=%.2f", gap_threshold)
 
     def monitor(
@@ -212,6 +218,35 @@ class MetaCognitiveMonitor:
             self_model_accuracy = self._compute_self_model_accuracy(
                 internal_model_state, external_observations
             )
+            
+            # ── 7. LLM 增强自我反思（若启用） ──
+            if self._llm is not None:
+                llm_reflection = self._llm_enhanced_reflection(
+                    internal_model_state, external_observations, performance_metrics, blind_spots
+                )
+                if llm_reflection:
+                    # 合并 LLM 发现的盲区
+                    existing_dims = {bs.dimension for bs in blind_spots}
+                    for llm_bs in llm_reflection.get("blind_spots", []):
+                        dim = llm_bs.get("dimension", "")
+                        if dim and dim not in existing_dims:
+                            blind_spots.append(
+                                BlindSpot(
+                                    dimension=dim,
+                                    coverage=0.0,
+                                    severity=llm_bs.get("severity", "medium"),
+                                    mitigation_strategy=llm_bs.get("description", "LLM 建议增加观测"),
+                                )
+                            )
+                    # 合并推荐行动
+                    for rec in llm_reflection.get("recommendations", []):
+                        if rec not in actions:
+                            actions.append(f"[LLM] {rec}")
+                    # 可选：用 LLM 的 model_gap 覆盖（如果差异显著）
+                    llm_gap = llm_reflection.get("model_gap")
+                    if llm_gap is not None and abs(llm_gap - model_gap) > 0.1:
+                        logger.info("LLM 修正 model_gap: %.3f -> %.3f", model_gap, llm_gap)
+                        model_gap = llm_gap
             
             report = MetaCognitiveReport(
                 self_model_accuracy=self_model_accuracy,
@@ -532,3 +567,57 @@ class MetaCognitiveMonitor:
         elif coverage < threshold:
             return "medium"
         return "low"
+
+    def _llm_enhanced_reflection(
+        self,
+        internal_state: ModelState,
+        external_observations: list[Observation],
+        metrics: MetricsSnapshot,
+        blind_spots: list[BlindSpot],
+    ) -> dict[str, Any] | None:
+        """调用 LLM 进行增强自我反思.
+        
+        Args:
+            internal_state: 内部模型状态.
+            external_observations: 外部观察记录.
+            metrics: 性能指标.
+            blind_spots: 已识别的盲区.
+        
+        Returns:
+            dict | None: LLM 反思结果，失败返回 None.
+        """
+        if self._llm is None:
+            return None
+        
+        try:
+            internal_dict = {
+                "capabilities": internal_state.estimated_capabilities,
+                "limitations": internal_state.estimated_limitations,
+            }
+            observations_dict = [
+                {
+                    "behavior": obs.behavior,
+                    "outcome": str(obs.outcome),
+                    "prediction": str(obs.prediction) if obs.prediction is not None else None,
+                }
+                for obs in external_observations[-10:]  # 最近 10 条
+            ]
+            metrics_dict = {
+                "task_performance": metrics.task_performance,
+                "resource_efficiency": metrics.resource_efficiency,
+                "robustness_score": metrics.robustness_score,
+                "learning_speed": metrics.learning_speed,
+            }
+            
+            result = self._llm.self_reflect(
+                internal_state=internal_dict,
+                external_observations=observations_dict,
+                metrics=metrics_dict,
+            )
+            logger.info("LLM 自我反思完成: blind_spots=%d, recommendations=%d",
+                        len(result.get("blind_spots", [])),
+                        len(result.get("recommendations", [])))
+            return result
+        except Exception as exc:
+            logger.warning("LLM 自我反思失败: %s", exc)
+            return None

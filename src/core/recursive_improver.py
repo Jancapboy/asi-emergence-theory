@@ -19,6 +19,7 @@ from src.exceptions import (
     StabilityViolationError,
     StrategySelectionError,
 )
+from src.llm.client import LLMClient
 from src.memory.procedural_memory import ProceduralMemory
 from src.safety.modification_depth import ModificationDepthPolicy
 from src.safety.sandbox import SandboxEnvironment
@@ -146,6 +147,11 @@ class RecursiveImprover:
         self._policy = ModificationDepthPolicy()
         self._config = get_config()
         self._strategy_library: list[ImprovementStrategy] = []
+        # LLM 客户端（根据配置启用）
+        self._llm: LLMClient | None = None
+        if self._config.get("llm.enabled", False):
+            self._llm = LLMClient()
+            logger.info("RecursiveImprover LLM 接入已启用")
         logger.info(
             "RecursiveImprover initialized: max_depth=%d",
             max_modification_depth,
@@ -435,7 +441,7 @@ class RecursiveImprover:
         使用多目标优化权衡:
             score = alpha * performance_delta - beta * risk_score - gamma * resource_cost
         
-        其中 alpha + beta + gamma = 1.0，默认 alpha=0.5, beta=0.3, gamma=0.2.
+        如果策略库为空且 LLM 已启用，调用 LLM 生成策略.
         
         Args:
             gap_vector: 差距向量.
@@ -452,6 +458,13 @@ class RecursiveImprover:
         try:
             if gap_vector.size == 0:
                 raise ValueError("gap_vector 不能为空")
+            
+            # 如果策略库为空且 LLM 已启用，尝试生成策略
+            if not available_strategies and self._llm is not None:
+                logger.info("策略库为空，调用 LLM 生成策略...")
+                llm_strategy = self._generate_strategy_with_llm(gap_vector, budget)
+                if llm_strategy is not None:
+                    available_strategies = [llm_strategy]
             
             cfg = self._config
             alpha = cfg.get("improver.alpha", 0.5)
@@ -599,3 +612,67 @@ class RecursiveImprover:
         # 实际实现依赖于具体组件类型
         # 返回性能变化估计
         return 0.01  # 占位
+
+    def _generate_strategy_with_llm(
+        self,
+        gap_vector: np.ndarray,
+        budget: ImprovementBudget,
+    ) -> ImprovementStrategy | None:
+        """调用 LLM 生成改进策略.
+        
+        Args:
+            gap_vector: 差距向量.
+            budget: 预算约束.
+        
+        Returns:
+            ImprovementStrategy | None: 生成的策略，失败返回 None.
+        """
+        if self._llm is None:
+            return None
+        
+        try:
+            gap_analysis = {
+                "gap_vector": gap_vector.tolist(),
+                "priority_dimensions": [],
+            }
+            budget_dict = {
+                "max_compute_hours": budget.max_compute_hours,
+                "max_energy_kwh": budget.max_energy_kwh,
+                "max_modification_depth": budget.max_modification_depth,
+            }
+            clearance_level = f"L{budget.max_modification_depth}"
+            
+            llm_result = self._llm.generate_improvement_strategy(
+                gap_analysis=gap_analysis,
+                budget=budget_dict,
+                clearance_level=clearance_level,
+            )
+            
+            # 解析 LLM 返回的策略
+            layer_map = {
+                "parameter": ModificationLayer.PARAMETER,
+                "structure": ModificationLayer.STRUCTURE,
+                "algorithm": ModificationLayer.ALGORITHM,
+                "code": ModificationLayer.CODE,
+                "architecture": ModificationLayer.ARCHITECTURE,
+                "metacognitive": ModificationLayer.METACOGNITIVE,
+                "goal": ModificationLayer.GOAL,
+            }
+            target_layer = layer_map.get(
+                llm_result.get("target_layer", "parameter").lower(),
+                ModificationLayer.PARAMETER,
+            )
+            
+            strategy = ImprovementStrategy(
+                strategy_id=f"llm_{uuid.uuid4().hex[:8]}",
+                name=llm_result.get("strategy_name", "llm_generated"),
+                target_layer=target_layer,
+                expected_performance_delta=float(llm_result.get("expected_delta", 0.1)),
+                estimated_risk_score=float(llm_result.get("risk_score", 0.2)),
+                resource_cost=float(llm_result.get("resource_cost", 0.5)),
+            )
+            logger.info("LLM 生成策略: %s (layer=%s)", strategy.name, strategy.target_layer.name)
+            return strategy
+        except Exception as exc:
+            logger.warning("LLM 策略生成失败: %s", exc)
+            return None
